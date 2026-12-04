@@ -6,9 +6,10 @@ use jero_core::{K3Error, QuantType, TensorView};
 use jero_kernels_rvv::{
     AttentionMaskConfig, BaselineKernel, VectorKernel, bidirectional_attention_f32,
     conv1d_k3_gelu_f32, dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_prefill_f32,
-    layernorm_f32, log_mel_spectrogram_whisper_f32, vec_dot_bf16, vec_dot_f16, vec_dot_iq4_nl,
-    vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
-    vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    layernorm_f32, log_mel_spectrogram_whisper_f32, matmul_f32_rows_parallel,
+    matmul_quant_parallel, vec_dot_bf16, vec_dot_f16, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k,
+    vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k,
+    vec_dot_q8_0,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -784,6 +785,251 @@ pub(crate) fn matvec_any(
 
     validate_finite_slice(weights.name(), out)?;
     Ok(())
+}
+
+fn validate_matmul_shapes(
+    out: &[f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+) -> Result<(usize, usize), K3Error> {
+    if seq_len == 0
+        || out.is_empty()
+        || inputs.is_empty()
+        || out.len() % seq_len != 0
+        || inputs.len() % seq_len != 0
+    {
+        return Err(bounds_err(
+            weights.name(),
+            out.len().max(1),
+            0,
+            format!(
+                "invalid batched matmul shapes: seq_len={seq_len}, out={}, in={}",
+                out.len(),
+                inputs.len()
+            ),
+        ));
+    }
+    let rows = out.len() / seq_len;
+    let cols = inputs.len() / seq_len;
+    let shape = weights.shape();
+    let matches_shape = shape.len() == 2
+        && ((shape[0] == rows && shape[1] == cols) || (shape[0] == cols && shape[1] == rows));
+    if !matches_shape {
+        return Err(bounds_err(
+            weights.name(),
+            checked_mul(weights.name(), rows, cols)?,
+            weights.num_elements(),
+            format!(
+                "weight '{}' shape {shape:?} does not match out({rows}) x in({cols})",
+                weights.name()
+            ),
+        ));
+    }
+    validate_finite_slice(weights.name(), inputs)?;
+    Ok((rows, cols))
+}
+
+fn decode_f32_weights_checked(
+    weights: &TensorView<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, K3Error> {
+    let expected_elems = checked_mul(weights.name(), rows, cols)?;
+    let req_bytes = checked_mul(weights.name(), expected_elems, size_of::<f32>())?;
+    let raw = weights.as_bytes();
+    if raw.len() < req_bytes {
+        return Err(bounds_err(
+            weights.name(),
+            expected_elems,
+            raw.len() / size_of::<f32>(),
+            format!(
+                "F32 tensor '{}' byte length {} < required {req_bytes}",
+                weights.name(),
+                raw.len()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_elems);
+    for (idx, chunk) in raw[..req_bytes].chunks_exact(4).enumerate() {
+        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !val.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: idx * 4,
+                byte_len: 4,
+                buffer_len: raw.len(),
+                reason: format!("non-finite F32 weight ({val}) in '{}'", weights.name()),
+            });
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn matmul_f32_batched_checked(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), K3Error> {
+    let decoded = decode_f32_weights_checked(weights, rows, cols)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_f32_rows_parallel(out, &decoded, inputs, seq_len, rows, cols)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len > 1 && rows.saturating_mul(cols) >= 1024 {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(rows)
+                .zip(inputs.par_chunks_exact(cols))
+                .for_each(|(dst_row, src_row)| {
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = dot_product_f32(&decoded[r * cols..(r + 1) * cols], src_row);
+                    }
+                });
+            return Ok(());
+        }
+        for pos in 0..seq_len {
+            let dst_row = &mut out[pos * rows..(pos + 1) * rows];
+            let src_row = &inputs[pos * cols..(pos + 1) * cols];
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                *dst = dot_product_f32(&decoded[r * cols..(r + 1) * cols], src_row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dispatches batched sequence matrix multiplication `out[seq_len, rows] = inputs[seq_len, cols] * W^T`.
+pub(crate) fn matmul_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    let (rows, cols) = validate_matmul_shapes(out, weights, inputs, seq_len)?;
+    if seq_len == 1 && rows < 1024 {
+        return matvec_any(out, weights, inputs);
+    }
+
+    match weights.quant() {
+        QuantType::F32 => {
+            matmul_f32_batched_checked(out, weights, inputs, seq_len, rows, cols)?;
+        }
+        QuantType::F16 | QuantType::BF16 => {
+            validate_raw_half_finite(
+                weights.name(),
+                weights.as_bytes(),
+                weights.num_elements(),
+                weights.quant() == QuantType::BF16,
+            )?;
+            matmul_quant_or_portable(out, weights, inputs, seq_len, rows, cols)?;
+        }
+        quant if is_supported_quant(quant) => {
+            matmul_quant_or_portable(out, weights, inputs, seq_len, rows, cols)?;
+        }
+        other => {
+            return Err(K3Error::unsupported_tensor_quant(
+                "whisper",
+                weights.name(),
+                other,
+            ));
+        }
+    }
+    validate_finite_slice(weights.name(), out)
+}
+
+#[cfg_attr(miri, allow(unused_variables))]
+fn matmul_quant_or_portable(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        #[cfg(not(miri))]
+        if seq_len == 1
+            && matches!(weights.quant(), QuantType::F16 | QuantType::BF16)
+            && rows >= 2048
+            && rayon::current_num_threads() > 1
+        {
+            use rayon::prelude::*;
+            let raw = weights.as_bytes();
+            let row_bytes = cols * 2;
+            let chunk_rows = 2048_usize;
+            return out.par_chunks_mut(chunk_rows).enumerate().try_for_each(
+                |(c_idx, dst_chunk)| {
+                    let r_start = c_idx * chunk_rows;
+                    let r_count = dst_chunk.len();
+                    let sub_raw = &raw[r_start * row_bytes..(r_start + r_count) * row_bytes];
+                    let sub_shape = [cols, r_count];
+                    let tv = TensorView::from_bytes(
+                        weights.name(),
+                        weights.quant(),
+                        &sub_shape,
+                        0,
+                        sub_raw,
+                    )?;
+                    if weights.quant() == QuantType::BF16 {
+                        vec_dot_bf16(dst_chunk, &tv, inputs)
+                    } else {
+                        vec_dot_f16(dst_chunk, &tv, inputs)
+                    }
+                },
+            );
+        }
+        let _ = (rows, cols);
+        matmul_quant_parallel(out, weights, inputs, seq_len)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len >= 4 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            return out
+                .par_chunks_exact_mut(rows)
+                .zip(inputs.par_chunks_exact(cols))
+                .try_for_each(|(dst_row, src_row)| matvec_any(dst_row, weights, src_row));
+        }
+        for pos in 0..seq_len {
+            matvec_any(
+                &mut out[pos * rows..(pos + 1) * rows],
+                weights,
+                &inputs[pos * cols..(pos + 1) * cols],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Adds optional row bias to every token row in `data` (`[seq_len, dim]`).
+#[cfg_attr(
+    miri,
+    expect(unused_variables, reason = "rayon row threshold unused under miri")
+)]
+pub(crate) fn add_bias_seq(data: &mut [f32], bias: Option<&[f32]>, seq_len: usize, dim: usize) {
+    let Some(b) = bias else {
+        return;
+    };
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        data.par_chunks_exact_mut(dim).for_each(|row| {
+            axpy_f32(row, b, 1.0);
+        });
+        return;
+    }
+    for row in data.chunks_exact_mut(dim) {
+        axpy_f32(row, b, 1.0);
+    }
 }
 
 fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Result<(), K3Error> {

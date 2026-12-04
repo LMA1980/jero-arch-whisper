@@ -15,9 +15,9 @@ pub use audio_dsp::{
     pcm_to_log_mel, pcm_to_log_mel_with_filters,
 };
 pub use recipe::{
-    WHISPER_EOT_TOKEN, WHISPER_NO_TIMESTAMPS_TOKEN_V2, WHISPER_NO_TIMESTAMPS_TOKEN_V3,
-    WHISPER_SOT_TOKEN, WHISPER_TRANSCRIBE_TOKEN_V2, WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_VOCAB_V2,
-    WHISPER_VOCAB_V3, WhisperRecipe, WhisperVariant,
+    WHISPER_EN_TOKEN, WHISPER_EOT_TOKEN, WHISPER_NO_TIMESTAMPS_TOKEN_V2,
+    WHISPER_NO_TIMESTAMPS_TOKEN_V3, WHISPER_SOT_TOKEN, WHISPER_TRANSCRIBE_TOKEN_V2,
+    WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_VOCAB_V2, WHISPER_VOCAB_V3, WhisperRecipe, WhisperVariant,
 };
 
 /// Canonical crate identifier for this architecture recipe package.
@@ -1344,5 +1344,66 @@ mod tests {
             recipe.prefill_step(&mut ctx_bad_tok, &full_w),
             Err(K3Error::TensorBoundsError { .. })
         ));
+    }
+
+    #[test]
+    fn test_wave2_sot_prompt_and_batched_f16_decode() {
+        let tiny = WhisperRecipe::tiny();
+        assert_eq!(WHISPER_EN_TOKEN, 50_259);
+        assert_eq!(
+            tiny.default_sot_prompt(),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSCRIBE_TOKEN_V2,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V2
+            ]
+        );
+        let turbo = WhisperRecipe::large_v3_turbo();
+        assert_eq!(
+            turbo.default_sot_prompt(),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSCRIBE_TOKEN_V3,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V3
+            ]
+        );
+
+        let mut recipe = tiny;
+        recipe.n_audio_layer = 1;
+        recipe.n_audio_state = 16;
+        recipe.audio_ffn_dim = 32;
+        recipe.n_audio_head = 2;
+        recipe.n_audio_ctx = 8;
+        recipe.n_text_layer = 1;
+        recipe.n_text_state = 16;
+        recipe.text_ffn_dim = 32;
+        recipe.n_text_head = 2;
+        recipe.n_vocab = 64;
+        recipe.n_text_ctx = 16;
+
+        let weights = build_whisper_tensors(&recipe, false, false);
+        let mel = det_vec(80 * 4, 77, 0.2);
+        let cross_len = recipe.cross_attn_kv_len(4).expect("cross len");
+        let mut cross_kv = vec![0.0_f32; cross_len];
+        let mut logits = vec![0.0_f32; recipe.n_vocab];
+        let mut self_kv = vec![0.0_f32; 2 * 16 * 16];
+        let prompt = [1_u32, 2, 3, 4];
+
+        let mut ctx = ExecutionContext::new(&prompt, 16, &mut logits, &mut self_kv)
+            .expect("ctx")
+            .with_audio_mel(&mel, 80, 4)
+            .expect("mel")
+            .with_cross_attn_kv(&mut cross_kv)
+            .expect("cross kv");
+        recipe
+            .prefill_step(&mut ctx, &weights)
+            .expect("prefill f16");
+        assert!(ctx.logits().iter().all(|v| v.is_finite()));
+
+        ctx.prepare_decode(5).expect("prep decode");
+        recipe.decode_step(&mut ctx, &weights).expect("decode f16");
+        assert!(ctx.logits().iter().all(|v| v.is_finite()));
     }
 }
