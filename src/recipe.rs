@@ -11,9 +11,9 @@ use crate::audio_dsp::{
     WHISPER_HOP_LENGTH, extract_mel_filters_from_weights, pcm_to_log_mel_with_filters,
 };
 use crate::ops::{
-    axpy_f32, bidirectional_attention, bounds_err, causal_attention_prefill, checked_mul,
-    conv1d_k3_gelu, cross_attention, dequantize_row_f32, gelu_inplace, is_supported_quant,
-    layernorm, matvec_any, validate_finite_slice,
+    add_bias_seq, axpy_f32, bidirectional_attention, bounds_err, causal_attention_prefill,
+    checked_mul, conv1d_k3_gelu, cross_attention, dequantize_row_f32, gelu_inplace,
+    is_supported_quant, layernorm, matmul_any, validate_finite_slice,
 };
 use crate::weights::{
     cross_attn_kv_aliases, decoder_block_aliases, decoder_mlp_aliases, encoder_block_aliases,
@@ -33,6 +33,9 @@ pub const WHISPER_EOT_TOKEN: u32 = 50_257;
 
 /// Canonical Whisper `<|startoftranscript|>` token ID for multilingual checkpoints.
 pub const WHISPER_SOT_TOKEN: u32 = 50_258;
+
+/// Canonical Whisper `<|en|>` English language token ID for multilingual checkpoints.
+pub const WHISPER_EN_TOKEN: u32 = 50_259;
 
 /// Canonical Whisper `<|transcribe|>` task token ID (`v1`/`v2`).
 pub const WHISPER_TRANSCRIBE_TOKEN_V2: u32 = 50_359;
@@ -236,6 +239,28 @@ impl WhisperRecipe {
                 architecture: "whisper".to_owned(),
                 reason: format!("unknown Whisper preset variant '{name}'"),
             }),
+        }
+    }
+
+    /// Returns the default 4-token English transcription SOT prompt:
+    /// `[<|startoftranscript|>, <|en|>, <|transcribe|>, <|notimestamps|>]`, selecting v2 or v3
+    /// task/no-timestamps token IDs based on `self.n_vocab`.
+    #[must_use]
+    pub const fn default_sot_prompt(&self) -> [u32; 4] {
+        if self.n_vocab >= WHISPER_VOCAB_V3 {
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSCRIBE_TOKEN_V3,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V3,
+            ]
+        } else {
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSCRIBE_TOKEN_V2,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V2,
+            ]
         }
     }
 
@@ -993,21 +1018,14 @@ impl WhisperRecipe {
         let fc2_b = load_enc_mlp_1d(weights, layer, "2.bias", "fc2.bias", d)?;
 
         let mut ffn = vec![0.0_f32; enc_len * ffn_dim];
-        for t in 0..enc_len {
-            let x_row = &norm[t * d..(t + 1) * d];
-            let ffn_row = &mut ffn[t * ffn_dim..(t + 1) * ffn_dim];
-            matvec_any(ffn_row, &fc1_w, x_row)?;
-            axpy_f32(ffn_row, &fc1_b, 1.0);
-        }
+        matmul_any(&mut ffn, &fc1_w, &norm, enc_len)?;
+        add_bias_seq(&mut ffn, Some(&fc1_b), enc_len, ffn_dim);
         gelu_inplace(&mut ffn)?;
 
-        let mut ffn_out = vec![0.0_f32; d];
-        for t in 0..enc_len {
-            let ffn_row = &ffn[t * ffn_dim..(t + 1) * ffn_dim];
-            matvec_any(&mut ffn_out, &fc2_w, ffn_row)?;
-            axpy_f32(&mut ffn_out, &fc2_b, 1.0);
-            axpy_f32(&mut hidden[t * d..(t + 1) * d], &ffn_out, 1.0);
-        }
+        let mut ffn_out = vec![0.0_f32; enc_len * d];
+        matmul_any(&mut ffn_out, &fc2_w, &ffn, enc_len)?;
+        add_bias_seq(&mut ffn_out, Some(&fc2_b), enc_len, d);
+        axpy_f32(hidden, &ffn_out, 1.0);
         Ok(())
     }
 
@@ -1018,7 +1036,6 @@ impl WhisperRecipe {
         enc_len: usize,
         cross_attn_kv: &mut [f32],
     ) -> Result<(), K3Error> {
-        let d_enc = self.n_audio_state;
         let d_dec = self.n_text_state;
         let plane_len = enc_len * d_dec;
         let layer_span = 2 * plane_len;
@@ -1037,7 +1054,7 @@ impl WhisperRecipe {
                 v_aliases[2].as_str(),
             ];
 
-            let k_w = require_2d_matvec(weights, &k_refs, d_dec, d_enc)?;
+            let k_w = require_2d_matvec(weights, &k_refs, d_dec, self.n_audio_state)?;
             let k_b = load_dec_opt_1d(
                 weights,
                 layer,
@@ -1045,7 +1062,7 @@ impl WhisperRecipe {
                 "encoder_attn.k_proj.bias",
                 d_dec,
             )?;
-            let v_w = require_2d_matvec(weights, &v_refs, d_dec, d_enc)?;
+            let v_w = require_2d_matvec(weights, &v_refs, d_dec, self.n_audio_state)?;
             let v_b = load_dec_1d(
                 weights,
                 layer,
@@ -1057,26 +1074,19 @@ impl WhisperRecipe {
             let layer_slice = &mut cross_attn_kv[layer * layer_span..(layer + 1) * layer_span];
             let (k_plane, v_plane) = layer_slice.split_at_mut(plane_len);
 
-            for t in 0..enc_len {
-                let enc_row = &enc_hidden[t * d_enc..(t + 1) * d_enc];
-                let k_dst = &mut k_plane[t * d_dec..(t + 1) * d_dec];
-                matvec_any(k_dst, &k_w, enc_row)?;
-                if let Some(kb) = k_b.as_deref() {
-                    axpy_f32(k_dst, kb, 1.0);
-                }
-
-                let v_dst = &mut v_plane[t * d_dec..(t + 1) * d_dec];
-                matvec_any(v_dst, &v_w, enc_row)?;
-                axpy_f32(v_dst, &v_b, 1.0);
-            }
+            matmul_any(k_plane, &k_w, enc_hidden, enc_len)?;
+            add_bias_seq(k_plane, k_b.as_deref(), enc_len, d_dec);
+            matmul_any(v_plane, &v_w, enc_hidden, enc_len)?;
+            add_bias_seq(v_plane, Some(&v_b), enc_len, d_dec);
         }
         Ok(())
     }
 
-    fn validate_cross_attn_kv(
+    fn validate_cross_attn_kv_bounds(
         &self,
         ctx: &ExecutionContext<'_>,
-    ) -> Result<(Vec<f32>, usize), K3Error> {
+        check_finite: bool,
+    ) -> Result<usize, K3Error> {
         let kv = ctx.cross_attn_kv().ok_or_else(|| K3Error::CapabilityMismatch {
             architecture: "whisper".to_owned(),
             reason: "Whisper decoder requires populated cross-attention K/V state via ExecutionContext::with_cross_attn_kv".to_owned(),
@@ -1132,8 +1142,10 @@ impl WhisperRecipe {
                 ));
             }
         }
-        validate_finite_slice("cross_attn_kv", kv)?;
-        Ok((kv.to_vec(), enc_len))
+        if check_finite {
+            validate_finite_slice("cross_attn_kv", kv)?;
+        }
+        Ok(enc_len)
     }
 
     fn decode_tokens(
@@ -1145,23 +1157,38 @@ impl WhisperRecipe {
     ) -> Result<(), K3Error> {
         let seq_len = tokens.len();
         let expected_geom = self.validate_decode_request(ctx, tokens, start_pos)?;
-        let (cross_kv, enc_len) = self.validate_cross_attn_kv(ctx)?;
+        let enc_len = self.validate_cross_attn_kv_bounds(ctx, start_pos == 0)?;
         let (mut hidden, tok_emb_view) = self.embed_decoder_tokens(weights, tokens, start_pos)?;
 
-        {
-            let mut kv_view = KvCacheView::new(ctx.kv_cache_mut(), expected_geom)?;
-            for layer in 0..self.n_text_layer {
-                self.run_decoder_layer(
+        for layer in 0..self.n_text_layer {
+            {
+                let mut kv_view = KvCacheView::new(ctx.kv_cache_mut(), expected_geom)?;
+                self.run_decoder_self_attn(
                     weights,
                     layer,
                     start_pos,
                     seq_len,
-                    enc_len,
-                    &cross_kv,
                     &mut kv_view,
                     &mut hidden,
                 )?;
             }
+            {
+                let cross_kv = ctx
+                    .cross_attn_kv()
+                    .ok_or_else(|| K3Error::CapabilityMismatch {
+                        architecture: "whisper".to_owned(),
+                        reason: "Whisper decoder missing cross_attn_kv".to_owned(),
+                    })?;
+                self.run_decoder_cross_attn(
+                    weights,
+                    layer,
+                    seq_len,
+                    enc_len,
+                    cross_kv,
+                    &mut hidden,
+                )?;
+            }
+            self.run_decoder_mlp(weights, layer, seq_len, &mut hidden)?;
         }
 
         ctx.advance_position(seq_len)?;
@@ -1363,31 +1390,11 @@ impl WhisperRecipe {
         )?;
 
         let out_logits = &mut ctx.logits_mut()[..self.n_vocab];
-        matvec_any(out_logits, proj_view, &final_norm)?;
+        matmul_any(out_logits, proj_view, &final_norm, 1)?;
         if let Some(bias) = proj_bias.as_deref() {
             axpy_f32(out_logits, bias, 1.0);
         }
         validate_finite_slice("whisper_logits", out_logits)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "decoder block requires layer index, positions, cached encoder KV, self KV view, and hidden buffer"
-    )]
-    fn run_decoder_layer(
-        &self,
-        weights: &dyn ModelWeights,
-        layer: usize,
-        start_pos: usize,
-        seq_len: usize,
-        enc_len: usize,
-        cross_kv: &[f32],
-        kv_view: &mut KvCacheView<'_>,
-        hidden: &mut [f32],
-    ) -> Result<(), K3Error> {
-        self.run_decoder_self_attn(weights, layer, start_pos, seq_len, kv_view, hidden)?;
-        self.run_decoder_cross_attn(weights, layer, seq_len, enc_len, cross_kv, hidden)?;
-        self.run_decoder_mlp(weights, layer, seq_len, hidden)
     }
 
     fn run_decoder_self_attn(
@@ -1520,24 +1527,18 @@ impl WhisperRecipe {
         )?;
 
         let mut q_self = vec![0.0_f32; seq_len * d];
-        let mut k_row = vec![0.0_f32; d];
-        let mut v_row = vec![0.0_f32; d];
+        let mut k_buf = vec![0.0_f32; seq_len * d];
+        let mut v_buf = vec![0.0_f32; seq_len * d];
+        matmul_any(&mut q_self, &q_w, norm, seq_len)?;
+        add_bias_seq(&mut q_self, Some(&q_b), seq_len, d);
+        matmul_any(&mut k_buf, &k_w, norm, seq_len)?;
+        add_bias_seq(&mut k_buf, k_b.as_deref(), seq_len, d);
+        matmul_any(&mut v_buf, &v_w, norm, seq_len)?;
+        add_bias_seq(&mut v_buf, Some(&v_b), seq_len, d);
         for m in 0..seq_len {
-            let x_row = &norm[m * d..(m + 1) * d];
-            let q_dst = &mut q_self[m * d..(m + 1) * d];
-            matvec_any(q_dst, &q_w, x_row)?;
-            axpy_f32(q_dst, &q_b, 1.0);
-
-            matvec_any(&mut k_row, &k_w, x_row)?;
-            if let Some(kb) = k_b.as_deref() {
-                axpy_f32(&mut k_row, kb, 1.0);
-            }
-            matvec_any(&mut v_row, &v_w, x_row)?;
-            axpy_f32(&mut v_row, &v_b, 1.0);
-
             let (k_slot, v_slot) = kv_view.write_pos_range(layer, start_pos + m)?;
-            k_slot.copy_from_slice(&k_row);
-            v_slot.copy_from_slice(&v_row);
+            k_slot.copy_from_slice(&k_buf[m * d..(m + 1) * d]);
+            v_slot.copy_from_slice(&v_buf[m * d..(m + 1) * d]);
         }
         Ok(q_self)
     }
@@ -1683,21 +1684,14 @@ impl WhisperRecipe {
         let fc2_b = load_dec_mlp_1d(weights, layer, "2.bias", "fc2.bias", d)?;
 
         let mut ffn = vec![0.0_f32; seq_len * ffn_dim];
-        for m in 0..seq_len {
-            let x_row = &norm[m * d..(m + 1) * d];
-            let ffn_row = &mut ffn[m * ffn_dim..(m + 1) * ffn_dim];
-            matvec_any(ffn_row, &fc1_w, x_row)?;
-            axpy_f32(ffn_row, &fc1_b, 1.0);
-        }
+        matmul_any(&mut ffn, &fc1_w, &norm, seq_len)?;
+        add_bias_seq(&mut ffn, Some(&fc1_b), seq_len, ffn_dim);
         gelu_inplace(&mut ffn)?;
 
-        let mut ffn_out = vec![0.0_f32; d];
-        for m in 0..seq_len {
-            let ffn_row = &ffn[m * ffn_dim..(m + 1) * ffn_dim];
-            matvec_any(&mut ffn_out, &fc2_w, ffn_row)?;
-            axpy_f32(&mut ffn_out, &fc2_b, 1.0);
-            axpy_f32(&mut hidden[m * d..(m + 1) * d], &ffn_out, 1.0);
-        }
+        let mut ffn_out = vec![0.0_f32; seq_len * d];
+        matmul_any(&mut ffn_out, &fc2_w, &ffn, seq_len)?;
+        add_bias_seq(&mut ffn_out, Some(&fc2_b), seq_len, d);
+        axpy_f32(hidden, &ffn_out, 1.0);
 
         Ok(())
     }
@@ -2161,6 +2155,7 @@ impl ArchRecipe for WhisperRecipe {
     }
 }
 
+#[cfg_attr(miri, allow(unused_variables))]
 fn apply_layernorm_rows(
     data: &mut [f32],
     rows: usize,
@@ -2169,6 +2164,18 @@ fn apply_layernorm_rows(
     bias: &[f32],
     eps: f32,
 ) -> Result<(), K3Error> {
+    #[cfg(not(miri))]
+    if rows >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return data.par_chunks_exact_mut(dim).try_for_each_init(
+            || vec![0.0_f32; dim],
+            |tmp, row| {
+                layernorm(tmp, row, Some(weight), Some(bias), eps)?;
+                row.copy_from_slice(tmp);
+                Ok(())
+            },
+        );
+    }
     let mut tmp = vec![0.0_f32; dim];
     for r in 0..rows {
         let row = &mut data[r * dim..(r + 1) * dim];
@@ -2186,14 +2193,8 @@ fn project_rows(
     weight: &TensorView<'_>,
     bias: Option<&[f32]>,
 ) -> Result<(), K3Error> {
-    for r in 0..rows {
-        let in_row = &input[r * dim..(r + 1) * dim];
-        let out_row = &mut out[r * dim..(r + 1) * dim];
-        matvec_any(out_row, weight, in_row)?;
-        if let Some(b) = bias {
-            axpy_f32(out_row, b, 1.0);
-        }
-    }
+    matmul_any(out, weight, input, rows)?;
+    add_bias_seq(out, bias, rows, dim);
     Ok(())
 }
 
