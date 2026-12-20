@@ -4,21 +4,56 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod assistive;
 mod audio_dsp;
+pub mod clap;
+pub mod diarization;
 mod ops;
+pub mod provenance;
+pub mod qoe;
 mod recipe;
+pub mod restoration;
+pub mod separation;
 mod weights;
 
+pub use assistive::{
+    IntelligibilityCalibration, LoraAdapterHead, SpeakerAdapterProfile, SpeakerAdapterSlot,
+};
 pub use audio_dsp::{
     WHISPER_CHUNK_SECONDS, WHISPER_HOP_LENGTH, WHISPER_MAX_FRAMES, WHISPER_N_BINS_201,
     WHISPER_N_BINS_257, WHISPER_N_FFT, WHISPER_SAMPLE_RATE, build_slaney_mel_filters,
     pcm_to_log_mel, pcm_to_log_mel_with_filters,
 };
-pub use recipe::{
-    WHISPER_EN_TOKEN, WHISPER_EOT_TOKEN, WHISPER_NO_TIMESTAMPS_TOKEN_V2,
-    WHISPER_NO_TIMESTAMPS_TOKEN_V3, WHISPER_SOT_TOKEN, WHISPER_TRANSCRIBE_TOKEN_V2,
-    WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_VOCAB_V2, WHISPER_VOCAB_V3, WhisperRecipe, WhisperVariant,
+pub use clap::ClapAudioRecipe;
+pub use diarization::{
+    EcapaTdnnConfig, EcapaTdnnRecipe, SileroVadRecipe, SpeakerTurnSpan, VadConfig, VadSegment,
+    VadStreamState, agglomerative_diarize,
 };
+pub use provenance::{
+    AasistConfig, AasistResult, AudioSealConfig, AudioSealDetectResult, AudioSealEmbedResult,
+    aasist_detect_spoof, audioseal_detect, audioseal_embed,
+};
+pub use qoe::{
+    AudioQoeConfig, AudioboxAestheticsResult, DnsMosResult, QOE_WINDOW_FEATURE_DIM, UtmosV2Result,
+    predict_audiobox_aesthetics, predict_dnsmos, predict_utmos_v2,
+};
+pub use recipe::{
+    AlignmentHead, AlignmentSpan, WHISPER_EN_TOKEN, WHISPER_EOT_TOKEN,
+    WHISPER_NO_TIMESTAMPS_TOKEN_V2, WHISPER_NO_TIMESTAMPS_TOKEN_V3, WHISPER_SOT_TOKEN,
+    WHISPER_TIMESTAMP_BEGIN_V2, WHISPER_TIMESTAMP_BEGIN_V3, WHISPER_TRANSCRIBE_TOKEN_V2,
+    WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_TRANSLATE_TOKEN_V2, WHISPER_TRANSLATE_TOKEN_V3,
+    WHISPER_VOCAB_V2, WHISPER_VOCAB_V3, WhisperRecipe, WhisperTask, WhisperVariant,
+    WordTimestampSpan, extract_dtw_alignment, extract_word_timestamps, median_filter_1d,
+    pool_alignment_attention,
+};
+pub use restoration::{
+    BandwidthExtConfig, BeatEvent, BinauralStereo, ChordSpan, DeepFilterNet3Config,
+    DeepFilterNet3State, HrtfSourcePosition, MasteredAudio, MasteringConfig,
+    SUPPORTED_AUDIO_SAMPLE_RATES, SyllableSpan, align_lyrics_syllables, bandwidth_extend_audio,
+    beatnet_track_beats_and_chords, build_erb_filterbank, master_audio, spatialize_binaural,
+    validate_supported_sample_rate,
+};
+pub use separation::{HybridDemucsRecipe, STEM_NAMES, SeparatedStems, StemSeparationConfig};
 
 /// Canonical crate identifier for this architecture recipe package.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -1405,5 +1440,806 @@ mod tests {
         ctx.prepare_decode(5).expect("prep decode");
         recipe.decode_step(&mut ctx, &weights).expect("decode f16");
         assert!(ctx.logits().iter().all(|v| v.is_finite()));
+    }
+
+    const TEST_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn push_f32_tensor(w: &mut OwnedWeights, name: &str, shape: Vec<usize>, vals: &[f32]) {
+        w.entries.push(OwnedTensor {
+            name: name.to_owned(),
+            quant: QuantType::F32,
+            shape,
+            bytes: encode_f32(vals),
+        });
+    }
+
+    fn build_clap_weights(recipe: &ClapAudioRecipe) -> OwnedWeights {
+        let mut w = OwnedWeights {
+            entries: Vec::new(),
+        };
+        let d = recipe.hidden_dim;
+        push_f32_tensor(
+            &mut w,
+            "clap.patch_embed.weight",
+            vec![d, recipe.n_mels],
+            &det_vec(d * recipe.n_mels, 11, 0.05),
+        );
+        push_f32_tensor(
+            &mut w,
+            "clap.patch_embed.bias",
+            vec![d],
+            &det_vec(d, 12, 0.02),
+        );
+        push_f32_tensor(
+            &mut w,
+            "clap.pos_embed",
+            vec![recipe.max_frames, d],
+            &det_vec(recipe.max_frames * d, 13, 0.03),
+        );
+        for l in 0..recipe.n_layers {
+            let s = 30 + l * 20;
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.ln1.weight"),
+                vec![d],
+                &det_ones_perturbed(d, s + 1),
+            );
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.ln1.bias"),
+                vec![d],
+                &det_vec(d, s + 2, 0.01),
+            );
+            for proj in ["q", "k", "v", "o"] {
+                push_f32_tensor(
+                    &mut w,
+                    &format!("clap.blocks.{l}.{proj}.weight"),
+                    vec![d, d],
+                    &det_vec(d * d, s + 3 + proj.len(), 0.05),
+                );
+            }
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.ln2.weight"),
+                vec![d],
+                &det_ones_perturbed(d, s + 9),
+            );
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.ln2.bias"),
+                vec![d],
+                &det_vec(d, s + 10, 0.01),
+            );
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.fc1.weight"),
+                vec![recipe.ffn_dim, d],
+                &det_vec(recipe.ffn_dim * d, s + 11, 0.04),
+            );
+            push_f32_tensor(
+                &mut w,
+                &format!("clap.blocks.{l}.fc2.weight"),
+                vec![d, recipe.ffn_dim],
+                &det_vec(d * recipe.ffn_dim, s + 12, 0.04),
+            );
+        }
+        push_f32_tensor(
+            &mut w,
+            "clap.ln.weight",
+            vec![d],
+            &det_ones_perturbed(d, 91),
+        );
+        push_f32_tensor(&mut w, "clap.ln.bias", vec![d], &det_vec(d, 92, 0.01));
+        push_f32_tensor(
+            &mut w,
+            "clap.audio_projection.weight",
+            vec![recipe.projection_dim, d],
+            &det_vec(recipe.projection_dim * d, 93, 0.07),
+        );
+        push_f32_tensor(
+            &mut w,
+            "clap.audio_projection.bias",
+            vec![recipe.projection_dim],
+            &det_vec(recipe.projection_dim, 94, 0.02),
+        );
+        w
+    }
+
+    #[test]
+    fn test_m12_whisper_translate_and_dtw_word_timestamps() {
+        let tiny = WhisperRecipe::tiny();
+        assert_eq!(
+            tiny.default_translate_sot_prompt(),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSLATE_TOKEN_V2,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V2
+            ]
+        );
+        assert_eq!(
+            tiny.sot_prompt_for_task(WHISPER_EN_TOKEN, WhisperTask::Translate, true),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSLATE_TOKEN_V2,
+                WHISPER_TIMESTAMP_BEGIN_V2
+            ]
+        );
+
+        let v3 = WhisperRecipe::large_v3_turbo();
+        assert_eq!(
+            v3.default_translate_sot_prompt(),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSLATE_TOKEN_V3,
+                WHISPER_NO_TIMESTAMPS_TOKEN_V3
+            ]
+        );
+        assert_eq!(
+            v3.sot_prompt_for_task(WHISPER_EN_TOKEN, WhisperTask::Translate, true),
+            [
+                WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
+                WHISPER_TRANSLATE_TOKEN_V3,
+                WHISPER_TIMESTAMP_BEGIN_V3
+            ]
+        );
+
+        // Fallback alignment heads when metadata omits explicit list
+        let fallback_heads = tiny.resolve_alignment_heads(&[]).expect("fallback heads");
+        assert_eq!(fallback_heads.len(), tiny.n_text_head);
+        assert!(
+            fallback_heads
+                .iter()
+                .all(|h| h.layer as usize == tiny.n_text_layer - 1)
+        );
+        assert!(
+            tiny.resolve_alignment_heads(&[AlignmentHead { layer: 99, head: 0 }])
+                .is_err()
+        );
+
+        // Median filter removes impulse spike
+        let smoothed = median_filter_1d(&[0.0, 0.0, 10.0, 0.0, 0.0], 3).expect("median filter");
+        assert!((smoothed[2] - 0.0).abs() < 1e-6);
+        assert!(median_filter_1d(&[1.0, 2.0], 2).is_err());
+
+        // Diagonal synthetic cross-attention -> monotonic DTW word spans
+        let n_tokens = 3;
+        let n_frames = 6;
+        let mut attn = vec![0.01_f32; 2 * 2 * n_tokens * n_frames];
+        for t in 0..n_tokens {
+            let f0 = t * 2;
+            attn[t * n_frames + f0] = 0.9;
+            attn[t * n_frames + f0 + 1] = 0.9;
+        }
+        let pooled = pool_alignment_attention(
+            &attn,
+            2,
+            2,
+            n_tokens,
+            n_frames,
+            &[AlignmentHead { layer: 0, head: 0 }],
+            3,
+        )
+        .expect("pool attn");
+        let spans = extract_dtw_alignment(&pooled, n_tokens, n_frames, 20, 120).expect("dtw spans");
+        assert_eq!(spans.len(), n_tokens);
+        let words = extract_word_timestamps(&["hello", "world"], &[1, 2], &spans, 120)
+            .expect("word timestamps");
+        assert_eq!(words.len(), 2);
+        assert!(words[0].start_ms <= words[0].end_ms);
+        assert!(words[0].end_ms <= words[1].start_ms);
+        assert!(words[1].end_ms <= 120);
+
+        // Reuse cached cross_attn_kv without recomputing audio encoder
+        let mut compact = compact_test_recipe();
+        compact.n_vocab = 64;
+        let w = build_whisper_tensors(&compact, false, false);
+        let mel = det_vec(80 * 4, 33, 0.15);
+        let mut ckv = vec![0.0_f32; compact.cross_attn_kv_len(4).unwrap()];
+        compact.encode_audio(&w, &mel, 80, 4, &mut ckv).unwrap();
+        let xattn = compact
+            .compute_cross_attention_weights(&w, &[1, 2, 3], &ckv, 2)
+            .expect("cross attn weights");
+        assert_eq!(
+            xattn.len(),
+            compact.n_text_layer * compact.n_text_head * 3 * 2
+        );
+        assert!(xattn.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_m12_vad_ecapa_and_deterministic_diarization() {
+        let vad_cfg = VadConfig {
+            sample_rate_hz: 16_000,
+            frame_size: 160,
+            hop_size: 80,
+            feature_dim: 4,
+            hidden_dim: 4,
+            threshold: 0.5,
+            min_speech_frames: 2,
+            min_silence_frames: 2,
+        };
+        let vad = SileroVadRecipe::new(vad_cfg).expect("vad recipe");
+        assert!(!vad.requires_kv_cache());
+
+        let mut vad_w = OwnedWeights {
+            entries: Vec::new(),
+        };
+        // Output gate strongly driven by hidden[0], cell input driven by RMS energy feature[0].
+        let mut cell_w = vec![0.0_f32; 16 * 8];
+        // i gate row 0: +20 on rms
+        cell_w[0] = 20.0;
+        // g gate row 0 (offset 8*8): +20 on rms
+        cell_w[8 * 8] = 20.0;
+        // o gate row 0 (offset 12*8): +20 on rms
+        cell_w[12 * 8] = 20.0;
+        push_f32_tensor(&mut vad_w, "vad.cell.weight", vec![16, 8], &cell_w);
+        let mut cell_b = vec![0.0_f32; 16];
+        cell_b[0] = -2.0;
+        cell_b[12] = -2.0;
+        push_f32_tensor(&mut vad_w, "vad.cell.bias", vec![16], &cell_b);
+        push_f32_tensor(
+            &mut vad_w,
+            "vad.head.weight",
+            vec![1, 4],
+            &[8.0, 0.0, 0.0, 0.0],
+        );
+        push_f32_tensor(&mut vad_w, "vad.head.bias", vec![1], &[-1.5]);
+
+        let mut clip = vec![0.0_f32; 400]; // silence
+        clip.extend(sine_pcm(400, 300.0)); // active speech burst
+        clip.extend(vec![0.0_f32; 400]); // silence
+        let (probs, segs) = vad.detect_segments(&vad_w, &clip).expect("vad detect");
+        assert!(
+            probs
+                .iter()
+                .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        );
+        assert!(probs[0] < 0.5, "leading silence must be suppressed");
+        assert!(!segs.is_empty(), "active speech burst must be detected");
+
+        // Missing weight fails closed
+        vad_w.remove("vad.head.bias");
+        assert!(vad.detect_segments(&vad_w, &clip).is_err());
+
+        // ECAPA-TDNN zero-KV speaker embedding extraction + deterministic 2-speaker clustering
+        let ecapa_cfg = EcapaTdnnConfig {
+            input_dim: 4,
+            hidden_dim: 6,
+            embedding_dim: 8,
+            sample_rate_hz: 16_000,
+        };
+        let ecapa = EcapaTdnnRecipe::new(ecapa_cfg).expect("ecapa recipe");
+        assert!(!ecapa.requires_kv_cache());
+        let mut ew = OwnedWeights {
+            entries: Vec::new(),
+        };
+        push_f32_tensor(
+            &mut ew,
+            "ecapa.tdnn.weight",
+            vec![6, 4],
+            &det_vec(24, 1, 0.1),
+        );
+        push_f32_tensor(&mut ew, "ecapa.tdnn.bias", vec![6], &det_vec(6, 2, 0.05));
+        push_f32_tensor(&mut ew, "ecapa.asp.weight", vec![1, 6], &det_vec(6, 3, 0.1));
+        push_f32_tensor(&mut ew, "ecapa.asp.bias", vec![1], &[0.0]);
+        push_f32_tensor(
+            &mut ew,
+            "ecapa.fc.weight",
+            vec![8, 12],
+            &det_vec(96, 4, 0.1),
+        );
+        push_f32_tensor(&mut ew, "ecapa.fc.bias", vec![8], &det_vec(8, 5, 0.05));
+        let spk_emb = ecapa
+            .extract_embedding(&ew, &det_vec(3 * 4, 7, 0.2), 3)
+            .expect("ecapa embedding");
+        let norm: f32 = spk_emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-4,
+            "speaker embedding must be unit norm"
+        );
+
+        let embs = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.99, 0.1, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.05, 0.99, 0.0, 0.0],
+        ];
+        let spans = vec![(0, 10), (10, 20), (25, 35), (40, 50)];
+        let turns = agglomerative_diarize(&embs, &spans, 10, 0.7).expect("diarize");
+        assert_eq!(turns.len(), 3, "contiguous speaker 0 turns must merge");
+        assert_eq!(turns[0].speaker_id, 0);
+        assert_eq!((turns[0].start_frame, turns[0].end_frame), (0, 20));
+        assert_eq!(turns[1].speaker_id, 1);
+        assert_eq!(turns[2].speaker_id, 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests CLAP GGUF vs SafeTensors parity, Matryoshka truncation, and 4-stem separation"
+    )]
+    fn test_m12_clap_gguf_safetensors_equivalence_and_stem_separation() {
+        let clap = ClapAudioRecipe {
+            n_mels: 8,
+            max_frames: 6,
+            hidden_dim: 8,
+            n_heads: 2,
+            n_layers: 1,
+            ffn_dim: 16,
+            projection_dim: 8,
+            norm_eps: 1e-5,
+        };
+        assert!(!clap.requires_kv_cache());
+        let weights = build_clap_weights(&clap);
+        let st_specs: Vec<(&str, QuantType, &[usize], &[u8])> = weights
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.quant,
+                    e.shape.as_slice(),
+                    e.bytes.as_slice(),
+                )
+            })
+            .collect();
+        let st_bytes = create_synthetic_safetensors(
+            &[
+                ("model_type", "clap"),
+                ("n_mels", "8"),
+                ("max_frames", "6"),
+                ("hidden_dim", "8"),
+                ("n_heads", "2"),
+                ("n_layers", "1"),
+                ("ffn_dim", "16"),
+                ("projection_dim", "8"),
+            ],
+            &st_specs,
+        );
+        let st = SafeTensorsFile::from_bytes(&st_bytes).expect("parse clap st");
+        let clap_st = ClapAudioRecipe::from_safetensors(&st).expect("hydrate clap st");
+
+        let gguf_shapes: Vec<Vec<usize>> = weights
+            .entries
+            .iter()
+            .map(|e| e.shape.iter().copied().rev().collect())
+            .collect();
+        let gguf_specs: Vec<(&str, QuantType, &[usize], &[u8])> = weights
+            .entries
+            .iter()
+            .zip(gguf_shapes.iter())
+            .map(|(e, s)| (e.name.as_str(), e.quant, s.as_slice(), e.bytes.as_slice()))
+            .collect();
+        let gguf_bytes = build_gguf_v3_with_payloads(
+            "clap",
+            &[
+                ("clap.n_mels", 8),
+                ("clap.max_frames", 6),
+                ("clap.hidden_dim", 8),
+                ("clap.n_heads", 2),
+                ("clap.n_layers", 1),
+                ("clap.ffn_dim", 16),
+                ("clap.projection_dim", 8),
+            ],
+            &gguf_specs,
+        );
+        let gguf = GgufFile::parse(&gguf_bytes).expect("parse clap gguf");
+        let clap_gg = ClapAudioRecipe::from_gguf(&gguf).expect("hydrate clap gguf");
+
+        let mel = det_vec(8 * 4, 41, 0.25);
+        let mut emb_st = vec![0.0_f32; 8];
+        let mut emb_gg = vec![0.0_f32; 8];
+        let mut logits = vec![0.0_f32; 2];
+        let mut empty_kv = [];
+        let mut ctx_st = ExecutionContext::new(&[], 8, &mut logits, &mut empty_kv)
+            .unwrap()
+            .with_audio_mel(&mel, 8, 4)
+            .unwrap()
+            .with_embedding_output(&mut emb_st, jero_core::EmbeddingPooling::Mean, None)
+            .unwrap();
+        clap_st.forward_classify(&mut ctx_st, &st).expect("clap st");
+        let mut ctx_gg = ExecutionContext::new(&[], 8, &mut logits, &mut empty_kv)
+            .unwrap()
+            .with_audio_mel(&mel, 8, 4)
+            .unwrap()
+            .with_embedding_output(&mut emb_gg, jero_core::EmbeddingPooling::Mean, None)
+            .unwrap();
+        clap_gg
+            .forward_classify(&mut ctx_gg, &gguf)
+            .expect("clap gguf");
+
+        let dot: f32 = emb_st.iter().zip(emb_gg.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            1.0 - dot < 1e-5,
+            "GGUF vs SafeTensors cosine distance too high: {}",
+            1.0 - dot
+        );
+        let norm: f32 = emb_st.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4);
+
+        // Matryoshka truncation
+        let emb_m = clap_st
+            .encode_audio_embedding(&st, &mel, 8, 4, Some(4))
+            .expect("matryoshka");
+        assert_eq!(emb_m.len(), 4);
+
+        // Bounded 4-stem separation
+        let sep_cfg = StemSeparationConfig {
+            sample_rate_hz: 16_000,
+            n_fft: 32,
+            hop_length: 8,
+            chunk_samples: 128,
+            chunk_overlap: 32,
+            hidden_dim: 8,
+        };
+        let sep = HybridDemucsRecipe::new(sep_cfg).expect("sep recipe");
+        assert!(!sep.requires_kv_cache());
+        let n_bins = sep_cfg.n_bins();
+        let mut sw = OwnedWeights {
+            entries: Vec::new(),
+        };
+        push_f32_tensor(
+            &mut sw,
+            "sep.enc.weight",
+            vec![8, n_bins],
+            &det_vec(8 * n_bins, 1, 0.05),
+        );
+        push_f32_tensor(&mut sw, "sep.enc.bias", vec![8], &det_vec(8, 2, 0.01));
+        push_f32_tensor(
+            &mut sw,
+            "sep.bottleneck.weight",
+            vec![8, 8],
+            &det_vec(64, 3, 0.05),
+        );
+        push_f32_tensor(
+            &mut sw,
+            "sep.bottleneck.bias",
+            vec![8],
+            &det_vec(8, 4, 0.01),
+        );
+        push_f32_tensor(
+            &mut sw,
+            "sep.dec.weight",
+            vec![4 * n_bins, 8],
+            &det_vec(4 * n_bins * 8, 5, 0.05),
+        );
+        push_f32_tensor(
+            &mut sw,
+            "sep.dec.bias",
+            vec![4 * n_bins],
+            &det_vec(4 * n_bins, 6, 0.01),
+        );
+        let mix = sine_pcm(256, 500.0);
+        let stems = sep.separate(&sw, &mix).expect("separate");
+        assert_eq!(stems.vocals.len(), mix.len());
+        assert_eq!(stems.drums.len(), mix.len());
+        assert_eq!(stems.bass.len(), mix.len());
+        assert_eq!(stems.other.len(), mix.len());
+        assert!(stems.max_reconstruction_error(&mix) < 0.15);
+
+        sw.remove("sep.dec.weight");
+        assert!(sep.separate(&sw, &mix).is_err());
+    }
+
+    #[test]
+    fn test_m12_restoration_mastering_hrtf_and_alignment() {
+        let dfn_cfg = DeepFilterNet3Config {
+            sample_rate_hz: 16_000,
+            n_fft: 64,
+            hop_length: 16,
+            n_erb_bands: 8,
+            df_order: 2,
+        };
+        let mut dfn_state = DeepFilterNet3State::new(dfn_cfg).expect("dfn state");
+        let mut dw = OwnedWeights {
+            entries: Vec::new(),
+        };
+        push_f32_tensor(&mut dw, "dfn.erb.weight", vec![8, 8], &det_vec(64, 7, 0.1));
+        push_f32_tensor(&mut dw, "dfn.erb.bias", vec![8], &[0.5_f32; 8]);
+        push_f32_tensor(&mut dw, "dfn.df.coeffs", vec![2], &[0.7, 0.3]);
+        let pcm = sine_pcm(256, 440.0);
+        let out_a = dfn_state.process_chunk(&dw, &pcm[..128]).expect("chunk 1");
+        let out_b = dfn_state.process_chunk(&dw, &pcm[128..]).expect("chunk 2");
+        let tail = dfn_state.flush();
+        assert!(
+            out_a
+                .iter()
+                .chain(out_b.iter())
+                .chain(tail.iter())
+                .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+        );
+        assert!(dfn_state.frames_processed() > 0);
+
+        // FlashSR 16 -> 48 kHz
+        let bwe_cfg = BandwidthExtConfig {
+            src_rate_hz: 16_000,
+            dst_rate_hz: 48_000,
+            n_fft: 64,
+            hop_length: 16,
+        };
+        let n_bins = 33_usize;
+        let mut bw = OwnedWeights {
+            entries: Vec::new(),
+        };
+        push_f32_tensor(
+            &mut bw,
+            "bwe.hf.weight",
+            vec![n_bins, n_bins],
+            &det_vec(n_bins * n_bins, 11, 0.02),
+        );
+        push_f32_tensor(&mut bw, "bwe.hf.bias", vec![n_bins], &vec![0.0_f32; n_bins]);
+        let sr_out = bandwidth_extend_audio(&sine_pcm(160, 440.0), &bw, &bwe_cfg).expect("flashsr");
+        assert_eq!(sr_out.len(), 480);
+        assert!(
+            sr_out
+                .iter()
+                .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+        );
+
+        // ITU-R BS.1770 LUFS mastering convergence on deterministic pink-like fixture
+        let quiet: Vec<f32> = sine_pcm(4_800, 1_000.0)
+            .into_iter()
+            .map(|s| s * 0.1)
+            .collect();
+        let m_cfg = MasteringConfig {
+            sample_rate_hz: 16_000,
+            target_lufs: -14.0,
+            true_peak_ceiling_db: -1.0,
+            max_iterations: 4,
+        };
+        let mastered = master_audio(&quiet, &m_cfg).expect("master");
+        assert!(mastered.peak_abs <= 1.0);
+        assert!((mastered.output_lufs - (-14.0)).abs() < 1.5);
+
+        // HRTF binaural symmetry at 0 deg azimuth
+        let mono = sine_pcm(256, 600.0);
+        let center = spatialize_binaural(
+            &mono,
+            HrtfSourcePosition {
+                azimuth_deg: 0.0,
+                elevation_deg: 0.0,
+                distance_m: 1.0,
+            },
+            16_000,
+            None,
+        )
+        .expect("hrtf center");
+        let sym_diff: f32 = center
+            .left
+            .iter()
+            .zip(center.right.iter())
+            .map(|(l, r)| (l - r).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(sym_diff < 1e-5, "front HRTF must be stereo-symmetric");
+
+        // BeatNet beats/chords + monotonic syllable alignment
+        let (beats, chords) = beatnet_track_beats_and_chords(&mono, 16_000).expect("beatnet");
+        assert!(!beats.is_empty() && !chords.is_empty());
+        for w in beats.windows(2) {
+            assert!(w[0].time_ms < w[1].time_ms);
+        }
+        let syls = align_lyrics_syllables(&mono, 16_000, &["la", "di", "da"]).expect("lyrics");
+        assert_eq!(syls.len(), 3);
+        for w in syls.windows(2) {
+            assert!(w[0].end_ms <= w[1].start_ms);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end verification of QoE scorecards, AudioSeal resampling recovery, AASIST, and LoRA isolation"
+    )]
+    fn test_m12_audio_qoe_provenance_anti_spoof_and_dysarthric_lora() {
+        let qoe_cfg = AudioQoeConfig {
+            sample_rate_hz: 16_000,
+            window_samples: 64,
+            hop_samples: 32,
+            model_digest: TEST_SHA256.to_owned(),
+            threshold: 0.1,
+            calibration_version: "1.0.0".to_owned(),
+        };
+        let mut qw = OwnedWeights {
+            entries: Vec::new(),
+        };
+        // Weight autocorrelation feature (idx 5) positively so clean harmonic beats white-like noise.
+        push_f32_tensor(
+            &mut qw,
+            "utmos.head.weight",
+            vec![1, QOE_WINDOW_FEATURE_DIM],
+            &[0.0, 0.0, 0.0, -1.0, -1.0, 3.0],
+        );
+        push_f32_tensor(&mut qw, "utmos.head.bias", vec![1], &[0.0]);
+        push_f32_tensor(
+            &mut qw,
+            "dnsmos.head.weight",
+            vec![3, QOE_WINDOW_FEATURE_DIM],
+            &[
+                0.0, 0.0, 0.0, -1.0, -1.0, 2.5, 0.0, 0.0, 0.0, -1.5, -1.5, 2.0, 0.0, 0.0, 0.0,
+                -1.2, -1.2, 2.8,
+            ],
+        );
+        push_f32_tensor(&mut qw, "dnsmos.head.bias", vec![3], &[0.0, 0.0, 0.0]);
+        push_f32_tensor(
+            &mut qw,
+            "audiobox.head.weight",
+            vec![4, QOE_WINDOW_FEATURE_DIM],
+            &det_vec(4 * QOE_WINDOW_FEATURE_DIM, 22, 0.3),
+        );
+        push_f32_tensor(
+            &mut qw,
+            "audiobox.head.bias",
+            vec![4],
+            &[0.1, 0.0, -0.1, 0.2],
+        );
+
+        let clean = sine_pcm(320, 440.0);
+        let noisy: Vec<f32> = (0..320)
+            .map(|i| if i % 2 == 0 { 0.4_f32 } else { -0.4_f32 })
+            .collect();
+        let u_clean = predict_utmos_v2("clean", &clean, &qw, &qoe_cfg).expect("utmos clean");
+        let u_noisy = predict_utmos_v2("noisy", &noisy, &qw, &qoe_cfg).expect("utmos noisy");
+        assert!((1.0..=5.0).contains(&u_clean.mos));
+        assert!(
+            u_clean.mos > u_noisy.mos,
+            "clean clip must score higher than noisy clip"
+        );
+        u_clean.scorecard.validate().expect("utmos scorecard valid");
+
+        let dns = predict_dnsmos("clean", &clean, &qw, &qoe_cfg).expect("dnsmos");
+        assert_eq!(dns.scorecard.scores.len(), 3);
+        let abx = predict_audiobox_aesthetics("clean", &clean, &qw, &qoe_cfg).expect("audiobox");
+        assert_eq!(abx.scorecard.scores.len(), 4);
+        assert!(
+            abx.scorecard
+                .scores
+                .iter()
+                .all(|s| s.metric == jero_core::PerceptualMetricKind::AudioboxAesthetics)
+        );
+
+        // AudioSeal embed + detect on clean AND 16->24->16 kHz resampled clip
+        let seal_cfg = AudioSealConfig {
+            sample_rate_hz: 16_000,
+            payload_bit_len: 4,
+            window_samples: 256,
+            min_snr_db: 18.0,
+            strength: 0.08,
+            c2pa_manifest_sha256: TEST_SHA256.to_owned(),
+            detection_threshold: 0.5,
+        };
+        let host = sine_pcm(1_024, 300.0);
+        let bits = [1_u8, 0, 1, 1];
+        let embedded = audioseal_embed(&host, &bits, &seal_cfg).expect("audioseal embed");
+        assert!(
+            embedded.snr_db >= 17.5,
+            "SNR floor violated: {}",
+            embedded.snr_db
+        );
+        let det_clean = audioseal_detect(&embedded.watermarked, &seal_cfg).expect("detect clean");
+        assert!(det_clean.detected);
+        assert_eq!(det_clean.decoded_bits, bits);
+        det_clean.provenance.validate().expect("provenance valid");
+
+        let len24 = restoration::calc_resampled_len(embedded.watermarked.len(), 16_000, 24_000)
+            .expect("len24");
+        let mut up24 = vec![0.0_f32; len24];
+        restoration::resample_audio(&mut up24, &embedded.watermarked, 16_000, 24_000)
+            .expect("up24");
+        let len16 = restoration::calc_resampled_len(up24.len(), 24_000, 16_000).expect("len16");
+        let mut rt16 = vec![0.0_f32; len16];
+        restoration::resample_audio(&mut rt16, &up24, 24_000, 16_000).expect("rt16");
+        let det_rs = audioseal_detect(&rt16, &seal_cfg).expect("detect resampled");
+        assert_eq!(det_rs.decoded_bits, bits);
+
+        // AASIST spectro-temporal anti-spoofing
+        let a_cfg = AasistConfig::default();
+        let mut aw = OwnedWeights {
+            entries: Vec::new(),
+        };
+        push_f32_tensor(
+            &mut aw,
+            "aasist.node_proj.weight",
+            vec![8, 4],
+            &det_vec(32, 1, 0.1),
+        );
+        push_f32_tensor(
+            &mut aw,
+            "aasist.node_proj.bias",
+            vec![8],
+            &det_vec(8, 2, 0.02),
+        );
+        push_f32_tensor(
+            &mut aw,
+            "aasist.gat.weight",
+            vec![8, 8],
+            &det_vec(64, 3, 0.1),
+        );
+        push_f32_tensor(
+            &mut aw,
+            "aasist.head.weight",
+            vec![2, 16],
+            &det_vec(32, 4, 0.15),
+        );
+        push_f32_tensor(&mut aw, "aasist.head.bias", vec![2], &[0.1, -0.1]);
+        let spoof = aasist_detect_spoof(&clean, &aw, &a_cfg).expect("aasist");
+        assert!(
+            spoof.spoof_probability.is_finite() && (0.0..=1.0).contains(&spoof.spoof_probability)
+        );
+
+        // Dysarthric / atypical-speech LoRA hot-swap, isolation, and zero-regression base model
+        let mut slot = SpeakerAdapterSlot::new();
+        let base_hidden = vec![1.0_f32, -2.0, 0.5, 3.0];
+        let mut pass = base_hidden.clone();
+        slot.apply_encoder_layer(0, &mut pass).expect("empty slot");
+        assert_eq!(pass, base_hidden, "unloaded slot must preserve base output");
+
+        let zero_head = LoraAdapterHead::new_zero(4, 2, 1.0).expect("zero head");
+        let mut enc_zero = std::collections::BTreeMap::new();
+        enc_zero.insert(0, zero_head);
+        let prof_zero = SpeakerAdapterProfile {
+            profile_id: "speaker-a".to_owned(),
+            payload_digest: TEST_SHA256.to_owned(),
+            encoder_heads: enc_zero,
+            decoder_heads: std::collections::BTreeMap::new(),
+            calibration: IntelligibilityCalibration::default(),
+        };
+        slot.load_profile(prof_zero).expect("load zero profile");
+        let mut zero_out = base_hidden.clone();
+        slot.apply_encoder_layer(0, &mut zero_out)
+            .expect("apply zero");
+        assert_eq!(
+            zero_out, base_hidden,
+            "zero-init LoRA must be zero-regression"
+        );
+
+        let active_head = LoraAdapterHead {
+            down_a: vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            up_b: vec![0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+            dim: 4,
+            rank: 2,
+            alpha: 2.0,
+        };
+        let mut enc_b = std::collections::BTreeMap::new();
+        enc_b.insert(0, active_head);
+        slot.load_profile(SpeakerAdapterProfile {
+            profile_id: "speaker-b".to_owned(),
+            payload_digest: TEST_SHA256.to_owned(),
+            encoder_heads: enc_b,
+            decoder_heads: std::collections::BTreeMap::new(),
+            calibration: IntelligibilityCalibration {
+                temperature: 1.5,
+                bias: 0.1,
+                reference_wer: Some(0.18),
+            },
+        })
+        .expect("load speaker b");
+        assert_eq!(slot.active_profile_id(), Some("speaker-b"));
+        let mut adapted = base_hidden.clone();
+        slot.apply_encoder_layer(0, &mut adapted).expect("apply b");
+        assert_ne!(adapted, base_hidden);
+        slot.unload();
+        let mut after_unload = base_hidden.clone();
+        slot.apply_encoder_layer(0, &mut after_unload)
+            .expect("after unload");
+        assert_eq!(
+            after_unload, base_hidden,
+            "unload must isolate and restore base"
+        );
+
+        // Path traversal profile ID rejected fail-closed
+        assert!(
+            slot.load_profile(SpeakerAdapterProfile {
+                profile_id: "../evil".to_owned(),
+                payload_digest: TEST_SHA256.to_owned(),
+                encoder_heads: std::collections::BTreeMap::new(),
+                decoder_heads: std::collections::BTreeMap::new(),
+                calibration: IntelligibilityCalibration::default(),
+            })
+            .is_err()
+        );
     }
 }

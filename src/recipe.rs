@@ -37,6 +37,12 @@ pub const WHISPER_SOT_TOKEN: u32 = 50_258;
 /// Canonical Whisper `<|en|>` English language token ID for multilingual checkpoints.
 pub const WHISPER_EN_TOKEN: u32 = 50_259;
 
+/// Canonical Whisper `<|translate|>` task token ID (`v1`/`v2`).
+pub const WHISPER_TRANSLATE_TOKEN_V2: u32 = 50_358;
+
+/// Canonical Whisper `<|translate|>` task token ID (`large-v3` / `large-v3-turbo`).
+pub const WHISPER_TRANSLATE_TOKEN_V3: u32 = 50_359;
+
 /// Canonical Whisper `<|transcribe|>` task token ID (`v1`/`v2`).
 pub const WHISPER_TRANSCRIBE_TOKEN_V2: u32 = 50_359;
 
@@ -48,6 +54,61 @@ pub const WHISPER_NO_TIMESTAMPS_TOKEN_V2: u32 = 50_363;
 
 /// Canonical Whisper `<|notimestamps|>` token ID (`large-v3` / `large-v3-turbo`).
 pub const WHISPER_NO_TIMESTAMPS_TOKEN_V3: u32 = 50_364;
+
+/// First Whisper timestamp token ID (`<|0.00|>`) for `v1`/`v2` checkpoints.
+pub const WHISPER_TIMESTAMP_BEGIN_V2: u32 = 50_364;
+
+/// First Whisper timestamp token ID (`<|0.00|>`) for `large-v3` / `large-v3-turbo` checkpoints.
+pub const WHISPER_TIMESTAMP_BEGIN_V3: u32 = 50_365;
+
+/// Decoding task selector for Whisper multilingual checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WhisperTask {
+    /// Same-language speech-to-text transcription (`<|transcribe|>`).
+    #[default]
+    Transcribe,
+    /// Speech-to-English translation (`<|translate|>`).
+    Translate,
+}
+
+/// Pair of `(decoder_layer, attention_head)` indices used for DTW cross-attention alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlignmentHead {
+    /// Zero-based decoder layer index.
+    pub layer: u32,
+    /// Zero-based cross-attention head index within `layer`.
+    pub head: u32,
+}
+
+/// Monotonic word-level timestamp span recovered from Whisper cross-attention DTW alignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordTimestampSpan {
+    /// Decoded word text.
+    pub word: String,
+    /// Inclusive start timestamp in milliseconds.
+    pub start_ms: u32,
+    /// Exclusive end timestamp in milliseconds (`>= start_ms`).
+    pub end_ms: u32,
+    /// Mean aligned cross-attention probability in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
+
+/// Token-level DTW alignment span in encoder frames and clamped milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlignmentSpan {
+    /// Zero-based token index in the aligned query sequence.
+    pub token_index: u32,
+    /// Inclusive start encoder frame.
+    pub start_frame: u32,
+    /// Exclusive end encoder frame (`>= start_frame`).
+    pub end_frame: u32,
+    /// Inclusive start timestamp in milliseconds clamped to audio duration.
+    pub start_ms: u32,
+    /// Exclusive end timestamp in milliseconds clamped to audio duration.
+    pub end_ms: u32,
+    /// Mean alignment probability in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
 
 /// Named `OpenAI` Whisper model size presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -247,21 +308,313 @@ impl WhisperRecipe {
     /// task/no-timestamps token IDs based on `self.n_vocab`.
     #[must_use]
     pub const fn default_sot_prompt(&self) -> [u32; 4] {
-        if self.n_vocab >= WHISPER_VOCAB_V3 {
-            [
-                WHISPER_SOT_TOKEN,
-                WHISPER_EN_TOKEN,
-                WHISPER_TRANSCRIBE_TOKEN_V3,
-                WHISPER_NO_TIMESTAMPS_TOKEN_V3,
-            ]
-        } else {
-            [
-                WHISPER_SOT_TOKEN,
-                WHISPER_EN_TOKEN,
-                WHISPER_TRANSCRIBE_TOKEN_V2,
-                WHISPER_NO_TIMESTAMPS_TOKEN_V2,
-            ]
+        self.sot_prompt_for_task(WHISPER_EN_TOKEN, WhisperTask::Transcribe, false)
+    }
+
+    /// Returns the 4-token English speech-to-text translation SOT prompt:
+    /// `[<|startoftranscript|>, <|en|>, <|translate|>, <|notimestamps|>]`, selecting v2 or v3
+    /// task/no-timestamps token IDs based on `self.n_vocab`.
+    #[must_use]
+    pub const fn default_translate_sot_prompt(&self) -> [u32; 4] {
+        self.sot_prompt_for_task(WHISPER_EN_TOKEN, WhisperTask::Translate, false)
+    }
+
+    /// Returns the task token ID (`<|transcribe|>` or `<|translate|>`) matching `self.n_vocab`.
+    #[must_use]
+    pub const fn task_token(&self, task: WhisperTask) -> u32 {
+        match (self.n_vocab >= WHISPER_VOCAB_V3, task) {
+            (true, WhisperTask::Transcribe) => WHISPER_TRANSCRIBE_TOKEN_V3,
+            (true, WhisperTask::Translate) => WHISPER_TRANSLATE_TOKEN_V3,
+            (false, WhisperTask::Transcribe) => WHISPER_TRANSCRIBE_TOKEN_V2,
+            (false, WhisperTask::Translate) => WHISPER_TRANSLATE_TOKEN_V2,
         }
+    }
+
+    /// Returns the `<|notimestamps|>` or `<|0.00|>` timestamp control token matching `self.n_vocab`.
+    #[must_use]
+    pub const fn timestamp_control_token(&self, include_timestamps: bool) -> u32 {
+        match (self.n_vocab >= WHISPER_VOCAB_V3, include_timestamps) {
+            (true, false) => WHISPER_NO_TIMESTAMPS_TOKEN_V3,
+            (true, true) => WHISPER_TIMESTAMP_BEGIN_V3,
+            (false, false) => WHISPER_NO_TIMESTAMPS_TOKEN_V2,
+            (false, true) => WHISPER_TIMESTAMP_BEGIN_V2,
+        }
+    }
+
+    /// Builds a 4-token SOT prompt prefix routing `language_token` through the requested
+    /// [`WhisperTask`] (`Transcribe` or `Translate`) and timestamp mode (`v2` vs `v3` layout).
+    #[must_use]
+    pub const fn sot_prompt_for_task(
+        &self,
+        language_token: u32,
+        task: WhisperTask,
+        include_timestamps: bool,
+    ) -> [u32; 4] {
+        [
+            WHISPER_SOT_TOKEN,
+            language_token,
+            self.task_token(task),
+            self.timestamp_control_token(include_timestamps),
+        ]
+    }
+
+    /// Builds a task-routed SOT prompt prefix and returns an error if any token ID falls outside
+    /// `self.n_vocab`.
+    ///
+    /// # Errors
+    /// Returns [`K3Error::TensorBoundsError`] if a language or task token exceeds `self.n_vocab`.
+    pub fn checked_sot_prompt_for_task(
+        &self,
+        language_token: u32,
+        task: WhisperTask,
+        include_timestamps: bool,
+    ) -> Result<[u32; 4], K3Error> {
+        let prompt = self.sot_prompt_for_task(language_token, task, include_timestamps);
+        for (idx, &tok) in prompt.iter().enumerate() {
+            if usize::try_from(tok).unwrap_or(usize::MAX) >= self.n_vocab {
+                return Err(bounds_err(
+                    "whisper_sot_prompt",
+                    self.n_vocab,
+                    tok as usize,
+                    format!(
+                        "SOT prompt token {tok} at index {idx} exceeds n_vocab={}",
+                        self.n_vocab
+                    ),
+                ));
+            }
+        }
+        Ok(prompt)
+    }
+
+    /// Resolves validated alignment heads, falling back to all heads in the final decoder layer
+    /// when `explicit_heads` is empty.
+    ///
+    /// # Errors
+    /// Returns [`K3Error::TensorBoundsError`] if any explicit head references an out-of-range
+    /// decoder layer or head index.
+    pub fn resolve_alignment_heads(
+        &self,
+        explicit_heads: &[AlignmentHead],
+    ) -> Result<Vec<AlignmentHead>, K3Error> {
+        self.validate_config()?;
+        if explicit_heads.is_empty() {
+            let last_layer = u32::try_from(self.n_text_layer - 1).unwrap_or(0);
+            let n_heads = u32::try_from(self.n_text_head).unwrap_or(1);
+            return Ok((0..n_heads)
+                .map(|head| AlignmentHead {
+                    layer: last_layer,
+                    head,
+                })
+                .collect());
+        }
+        for spec in explicit_heads {
+            if (spec.layer as usize) >= self.n_text_layer
+                || (spec.head as usize) >= self.n_text_head
+            {
+                return Err(bounds_err(
+                    "whisper_alignment_heads",
+                    self.n_text_layer,
+                    spec.layer as usize,
+                    format!(
+                        "alignment head ({}, {}) out of bounds for {} layers x {} heads",
+                        spec.layer, spec.head, self.n_text_layer, self.n_text_head
+                    ),
+                ));
+            }
+        }
+        Ok(explicit_heads.to_vec())
+    }
+
+    /// Computes normalized cross-attention weights `[n_text_layer, n_text_head, q_len, enc_len]`
+    /// by reusing cached `cross_attn_kv` without recomputing the audio encoder.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] on invalid config, missing weights, mismatched `cross_attn_kv`, or
+    /// non-finite values.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "computes cached cross-attention probability maps across decoder layers without encoder recomputation"
+    )]
+    pub fn compute_cross_attention_weights(
+        &self,
+        weights: &dyn ModelWeights,
+        tokens: &[u32],
+        cross_kv: &[f32],
+        enc_len: usize,
+    ) -> Result<Vec<f32>, K3Error> {
+        self.validate_config()?;
+        if tokens.is_empty() || enc_len == 0 {
+            return Err(bounds_err(
+                "cross_attn_weights",
+                1,
+                0,
+                "tokens and enc_len must be non-zero".to_owned(),
+            ));
+        }
+        let d = self.n_text_state;
+        let head_dim = self.text_head_dim();
+        let expected_kv = checked_mul(
+            "cross_attn_kv",
+            self.n_text_layer,
+            checked_mul("cross_attn_kv", 2 * enc_len, d)?,
+        )?;
+        if cross_kv.len() != expected_kv {
+            return Err(bounds_err(
+                "cross_attn_kv",
+                expected_kv,
+                cross_kv.len(),
+                format!(
+                    "cross_attn_kv length {} != expected {expected_kv}",
+                    cross_kv.len()
+                ),
+            ));
+        }
+        validate_finite_slice("cross_attn_kv", cross_kv)?;
+        let (mut hidden, _) = self.embed_decoder_tokens(weights, tokens, 0)?;
+        let seq_len = tokens.len();
+        let mut attn_weights = vec![
+            0.0_f32;
+            checked_mul(
+                "cross_attn_weights",
+                self.n_text_layer,
+                checked_mul(
+                    "cross_attn_weights",
+                    self.n_text_head,
+                    checked_mul("cross_attn_weights", seq_len, enc_len)?,
+                )?,
+            )?
+        ];
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "head_dim fits comfortably in f32"
+        )]
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let plane_len = enc_len * d;
+        let layer_attn_stride = self.n_text_head * seq_len * enc_len;
+
+        for layer in 0..self.n_text_layer {
+            let cross_ln_w = load_dec_1d(
+                weights,
+                layer,
+                "cross_attn_ln.weight",
+                "encoder_attn_layer_norm.weight",
+                d,
+            )?;
+            let cross_ln_b = load_dec_1d(
+                weights,
+                layer,
+                "cross_attn_ln.bias",
+                "encoder_attn_layer_norm.bias",
+                d,
+            )?;
+            let mut norm = hidden.clone();
+            apply_layernorm_rows(
+                &mut norm,
+                seq_len,
+                d,
+                &cross_ln_w,
+                &cross_ln_b,
+                self.norm_eps,
+            )?;
+            let cross_q_w = load_dec_2d(
+                weights,
+                layer,
+                "cross_attn.query.weight",
+                "encoder_attn.q_proj.weight",
+                d,
+                d,
+            )?;
+            let cross_q_b = load_dec_1d(
+                weights,
+                layer,
+                "cross_attn.query.bias",
+                "encoder_attn.q_proj.bias",
+                d,
+            )?;
+            let mut q_cross = vec![0.0_f32; seq_len * d];
+            project_rows(
+                &mut q_cross,
+                &norm,
+                seq_len,
+                d,
+                &cross_q_w,
+                Some(&cross_q_b),
+            )?;
+
+            let layer_base = layer * 2 * plane_len;
+            let k_enc = &cross_kv[layer_base..layer_base + plane_len];
+            let v_enc = &cross_kv[layer_base + plane_len..layer_base + 2 * plane_len];
+            let mut cross_ctx = vec![0.0_f32; seq_len * d];
+
+            for q_idx in 0..seq_len {
+                for h in 0..self.n_text_head {
+                    let q_off = (q_idx * self.n_text_head + h) * head_dim;
+                    let q_head = &q_cross[q_off..q_off + head_dim];
+                    let dst_off = layer * layer_attn_stride + (h * seq_len + q_idx) * enc_len;
+                    let row = &mut attn_weights[dst_off..dst_off + enc_len];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (e, slot) in row.iter_mut().enumerate() {
+                        let k_off = (e * self.n_text_head + h) * head_dim;
+                        let s =
+                            crate::ops::dot_product_f32(q_head, &k_enc[k_off..k_off + head_dim])
+                                * scale;
+                        *slot = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum = 0.0_f32;
+                    for s in row.iter_mut() {
+                        let w = (*s - max_s).exp();
+                        *s = w;
+                        sum += w;
+                    }
+                    let inv = if sum > 0.0 && sum.is_finite() {
+                        1.0 / sum
+                    } else {
+                        0.0
+                    };
+                    for s in row.iter_mut() {
+                        *s *= inv;
+                    }
+                    let out_head = &mut cross_ctx[q_off..q_off + head_dim];
+                    out_head.fill(0.0);
+                    for (e, &w) in row.iter().enumerate() {
+                        let v_off = (e * self.n_text_head + h) * head_dim;
+                        axpy_f32(out_head, &v_enc[v_off..v_off + head_dim], w);
+                    }
+                }
+            }
+
+            let cross_out_w = load_dec_2d(
+                weights,
+                layer,
+                "cross_attn.out.weight",
+                "encoder_attn.out_proj.weight",
+                d,
+                d,
+            )?;
+            let cross_out_b = load_dec_1d(
+                weights,
+                layer,
+                "cross_attn.out.bias",
+                "encoder_attn.out_proj.bias",
+                d,
+            )?;
+            let mut proj_buf = vec![0.0_f32; seq_len * d];
+            project_rows(
+                &mut proj_buf,
+                &cross_ctx,
+                seq_len,
+                d,
+                &cross_out_w,
+                Some(&cross_out_b),
+            )?;
+            axpy_f32(&mut hidden, &proj_buf, 1.0);
+            self.run_decoder_mlp(weights, layer, seq_len, &mut hidden)?;
+        }
+        validate_finite_slice("cross_attn_weights", &attn_weights)?;
+        Ok(attn_weights)
     }
 
     /// Hydrates a [`WhisperRecipe`] from parsed [`ModelMetadata`] (both GGUF and `SafeTensors`).
@@ -2630,4 +2983,325 @@ const fn infer_head_count(d_model: usize) -> usize {
     } else {
         1
     }
+}
+
+/// Applies a 1D edge-padded median filter of odd `width` to `values`.
+///
+/// # Errors
+/// Returns [`K3Error::TensorBoundsError`] if `values` is empty, contains non-finite values, or
+/// `width` is zero or even.
+pub fn median_filter_1d(values: &[f32], width: usize) -> Result<Vec<f32>, K3Error> {
+    if values.is_empty() {
+        return Err(bounds_err(
+            "median_filter_1d",
+            1,
+            0,
+            "values must not be empty".to_owned(),
+        ));
+    }
+    if width == 0 || width % 2 == 0 {
+        return Err(bounds_err(
+            "median_filter_1d",
+            3,
+            width,
+            format!("median filter width must be positive and odd, got {width}"),
+        ));
+    }
+    validate_finite_slice("median_filter_1d", values)?;
+    if width == 1 || values.len() == 1 {
+        return Ok(values.to_vec());
+    }
+    let radius = width / 2;
+    let last = values.len() - 1;
+    let mut window = Vec::with_capacity(width);
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        window.clear();
+        for k in 0..width {
+            let shifted = i.saturating_add(k);
+            let idx = shifted.saturating_sub(radius).min(last);
+            window.push(values[idx]);
+        }
+        window.sort_by(f32::total_cmp);
+        out.push(window[radius]);
+    }
+    Ok(out)
+}
+
+/// Averages selected alignment heads from `[n_text_layer, n_text_head, n_tokens, n_frames]`,
+/// z-normalizes across frames, and applies a 1D median filter per token row.
+///
+/// # Errors
+/// Returns [`K3Error::TensorBoundsError`] on shape mismatch, non-finite inputs, or invalid filter
+/// width.
+pub fn pool_alignment_attention(
+    attn_weights: &[f32],
+    n_layers: usize,
+    n_heads: usize,
+    n_tokens: usize,
+    n_frames: usize,
+    heads: &[AlignmentHead],
+    median_width: usize,
+) -> Result<Vec<f32>, K3Error> {
+    if n_layers == 0 || n_heads == 0 || n_tokens == 0 || n_frames == 0 || heads.is_empty() {
+        return Err(bounds_err(
+            "alignment_attention",
+            1,
+            0,
+            "attention dimensions and heads must be non-empty".to_owned(),
+        ));
+    }
+    let expected = checked_mul(
+        "alignment_attention",
+        n_layers,
+        checked_mul(
+            "alignment_attention",
+            n_heads,
+            checked_mul("alignment_attention", n_tokens, n_frames)?,
+        )?,
+    )?;
+    if attn_weights.len() != expected {
+        return Err(bounds_err(
+            "alignment_attention",
+            expected,
+            attn_weights.len(),
+            format!(
+                "attn_weights length {} != expected {expected}",
+                attn_weights.len()
+            ),
+        ));
+    }
+    validate_finite_slice("alignment_attention", attn_weights)?;
+
+    let mut pooled = vec![0.0_f32; n_tokens * n_frames];
+    let head_stride = n_tokens * n_frames;
+    let layer_stride = n_heads * head_stride;
+    for spec in heads {
+        let l = spec.layer as usize;
+        let h = spec.head as usize;
+        if l >= n_layers || h >= n_heads {
+            return Err(bounds_err(
+                "alignment_heads",
+                n_layers,
+                l,
+                format!("alignment head ({l}, {h}) out of bounds for {n_layers}x{n_heads}"),
+            ));
+        }
+        let base = l * layer_stride + h * head_stride;
+        for (dst, &src) in pooled
+            .iter_mut()
+            .zip(&attn_weights[base..base + head_stride])
+        {
+            *dst += src;
+        }
+    }
+    #[expect(clippy::cast_precision_loss, reason = "head count fits in f32")]
+    let inv_h = 1.0_f32 / (heads.len() as f32);
+    for v in &mut pooled {
+        *v *= inv_h;
+    }
+
+    let mut filtered = Vec::with_capacity(pooled.len());
+    #[expect(clippy::cast_precision_loss, reason = "frame count fits in f32")]
+    let inv_f = 1.0_f32 / (n_frames as f32);
+    for row in pooled.chunks_exact(n_frames) {
+        let mean = row.iter().copied().sum::<f32>() * inv_f;
+        let var = row.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() * inv_f;
+        let std = (var + 1e-6_f32).sqrt();
+        let normed: Vec<f32> = row.iter().map(|&x| (x - mean) / std).collect();
+        let smooth = median_filter_1d(&normed, median_width)?;
+        filtered.extend_from_slice(&smooth);
+    }
+    Ok(filtered)
+}
+
+/// Recovers monotonic non-overlapping token alignment spans using Dynamic Time Warping (DTW) over
+/// a `[n_tokens, n_frames]` attention probability/score matrix.
+///
+/// # Errors
+/// Returns [`K3Error::TensorBoundsError`] if dimensions are zero, lengths mismatch, or matrix
+/// contains non-finite values.
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs DTW DP accumulation, backtracking, and monotonic timestamp clamping"
+)]
+pub fn extract_dtw_alignment(
+    attn_matrix: &[f32],
+    n_tokens: usize,
+    n_frames: usize,
+    frame_ms: u32,
+    audio_duration_ms: u32,
+) -> Result<Vec<AlignmentSpan>, K3Error> {
+    if n_tokens == 0 || n_frames == 0 {
+        return Err(bounds_err(
+            "dtw_attention",
+            1,
+            0,
+            "n_tokens and n_frames must be non-zero".to_owned(),
+        ));
+    }
+    let expected = checked_mul("dtw_attention", n_tokens, n_frames)?;
+    if attn_matrix.len() != expected {
+        return Err(bounds_err(
+            "dtw_attention",
+            expected,
+            attn_matrix.len(),
+            format!(
+                "dtw attention matrix len {} != {n_tokens}x{n_frames}",
+                attn_matrix.len()
+            ),
+        ));
+    }
+    validate_finite_slice("dtw_attention", attn_matrix)?;
+
+    // Build cost matrix (-score) and DP table over (n_tokens + 1) x (n_frames + 1).
+    let cols = n_frames + 1;
+    let mut dp = vec![f32::INFINITY; (n_tokens + 1) * cols];
+    let mut trace = vec![0_u8; (n_tokens + 1) * cols]; // 1 = diag, 2 = up, 3 = left
+    dp[0] = 0.0;
+
+    for i in 1..=n_tokens {
+        for j in 1..=n_frames {
+            let cost = -attn_matrix[(i - 1) * n_frames + (j - 1)];
+            let diag = dp[(i - 1) * cols + (j - 1)];
+            let up = dp[(i - 1) * cols + j];
+            let left = dp[i * cols + (j - 1)];
+            let (best_prev, dir) = if diag <= up && diag <= left {
+                (diag, 1_u8)
+            } else if left <= up {
+                (left, 3_u8)
+            } else {
+                (up, 2_u8)
+            };
+            dp[i * cols + j] = cost + best_prev;
+            trace[i * cols + j] = dir;
+        }
+    }
+
+    // Backtrack optimal monotonic path from (n_tokens, n_frames) to (0, 0).
+    let mut start_frames = vec![u32::MAX; n_tokens];
+    let mut end_frames = vec![0_u32; n_tokens];
+    let mut score_sum = vec![0.0_f32; n_tokens];
+    let mut score_cnt = vec![0_u32; n_tokens];
+    let mut i = n_tokens;
+    let mut j = n_frames;
+    while i > 0 && j > 0 {
+        let tok = i - 1;
+        let frm = u32::try_from(j - 1).unwrap_or(u32::MAX);
+        start_frames[tok] = start_frames[tok].min(frm);
+        end_frames[tok] = end_frames[tok].max(frm.saturating_add(1));
+        let val = attn_matrix[tok * n_frames + (j - 1)];
+        score_sum[tok] += 1.0_f32 / (1.0_f32 + (-val).exp());
+        score_cnt[tok] = score_cnt[tok].saturating_add(1);
+        match trace[i * cols + j] {
+            1 => {
+                i -= 1;
+                j -= 1;
+            }
+            2 => i -= 1,
+            3 => j -= 1,
+            _ => {
+                i = i.saturating_sub(1);
+                j = j.saturating_sub(1);
+            }
+        }
+    }
+
+    let max_frame = u32::try_from(n_frames).unwrap_or(u32::MAX);
+    let mut prev_end_ms = 0_u32;
+    let mut spans = Vec::with_capacity(n_tokens);
+    for tok in 0..n_tokens {
+        let raw_start = if start_frames[tok] == u32::MAX {
+            0
+        } else {
+            start_frames[tok].min(max_frame)
+        };
+        let raw_end = end_frames[tok].max(raw_start).min(max_frame);
+        let mut start_ms = raw_start.saturating_mul(frame_ms).min(audio_duration_ms);
+        let mut end_ms = raw_end.saturating_mul(frame_ms).min(audio_duration_ms);
+        if start_ms < prev_end_ms {
+            start_ms = prev_end_ms;
+        }
+        if end_ms < start_ms {
+            end_ms = start_ms;
+        }
+        prev_end_ms = end_ms;
+        let confidence = if score_cnt[tok] > 0 {
+            #[expect(clippy::cast_precision_loss, reason = "frame count fits in f32")]
+            let c = (score_sum[tok] / (score_cnt[tok] as f32)).clamp(0.0, 1.0);
+            c
+        } else {
+            0.0
+        };
+        spans.push(AlignmentSpan {
+            token_index: u32::try_from(tok).unwrap_or(u32::MAX),
+            start_frame: raw_start,
+            end_frame: raw_end,
+            start_ms,
+            end_ms,
+            confidence,
+        });
+    }
+    Ok(spans)
+}
+
+/// Groups token-level DTW alignment spans into monotonic non-overlapping word-level timestamps.
+///
+/// # Errors
+/// Returns [`K3Error::TensorBoundsError`] if `words` is empty, `token_spans` length disagrees
+/// with `word_token_counts.iter().sum()`, or spans fail validation.
+pub fn extract_word_timestamps(
+    words: &[&str],
+    word_token_counts: &[usize],
+    token_spans: &[AlignmentSpan],
+    audio_duration_ms: u32,
+) -> Result<Vec<WordTimestampSpan>, K3Error> {
+    if words.is_empty() || words.len() != word_token_counts.len() {
+        return Err(bounds_err(
+            "word_timestamps",
+            words.len().max(1),
+            word_token_counts.len(),
+            "words and word_token_counts must be non-empty and equal length".to_owned(),
+        ));
+    }
+    let total_tokens: usize = word_token_counts.iter().sum();
+    if total_tokens != token_spans.len() {
+        return Err(bounds_err(
+            "word_timestamps",
+            total_tokens,
+            token_spans.len(),
+            format!(
+                "token_spans len {} != sum of word_token_counts ({total_tokens})",
+                token_spans.len()
+            ),
+        ));
+    }
+    let mut cursor = 0_usize;
+    let mut prev_end = 0_u32;
+    let mut out = Vec::with_capacity(words.len());
+    for (&word, &count) in words.iter().zip(word_token_counts.iter()) {
+        if count == 0 {
+            return Err(bounds_err(
+                "word_timestamps",
+                1,
+                0,
+                format!("word '{word}' must map to at least one token"),
+            ));
+        }
+        let group = &token_spans[cursor..cursor + count];
+        cursor += count;
+        let start_ms = group[0].start_ms.max(prev_end).min(audio_duration_ms);
+        let end_ms = group[count - 1].end_ms.max(start_ms).min(audio_duration_ms);
+        prev_end = end_ms;
+        #[expect(clippy::cast_precision_loss, reason = "word token count fits in f32")]
+        let confidence = (group.iter().map(|s| s.confidence).sum::<f32>() / (count as f32))
+            .clamp(0.0_f32, 1.0_f32);
+        out.push(WordTimestampSpan {
+            word: word.to_owned(),
+            start_ms,
+            end_ms,
+            confidence,
+        });
+    }
+    Ok(out)
 }
