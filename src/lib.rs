@@ -8,12 +8,14 @@ pub mod assistive;
 mod audio_dsp;
 pub mod clap;
 pub mod diarization;
+pub mod duplex_asr;
 mod ops;
 pub mod provenance;
 pub mod qoe;
 mod recipe;
 pub mod restoration;
 pub mod separation;
+pub mod tts_codecs;
 mod weights;
 
 pub use assistive::{
@@ -28,6 +30,10 @@ pub use clap::ClapAudioRecipe;
 pub use diarization::{
     EcapaTdnnConfig, EcapaTdnnRecipe, SileroVadRecipe, SpeakerTurnSpan, VadConfig, VadSegment,
     VadStreamState, agglomerative_diarize,
+};
+pub use duplex_asr::{
+    ClefRecipe, CohereAsrV2Recipe, MOSHI_DEFAULT_CODEBOOKS, MoshiFrameOutput, MoshiRecipe,
+    MoshiStreamState, PocketTtsRecipe,
 };
 pub use provenance::{
     AasistConfig, AasistResult, AudioSealConfig, AudioSealDetectResult, AudioSealEmbedResult,
@@ -54,6 +60,10 @@ pub use restoration::{
     validate_supported_sample_rate,
 };
 pub use separation::{HybridDemucsRecipe, STEM_NAMES, SeparatedStems, StemSeparationConfig};
+pub use tts_codecs::{
+    CodecSynthesisResult, MAX_CODEC_CODEBOOKS, MAX_UPSAMPLE_FACTOR, Qwen3TtsRecipe,
+    SUPPORTED_TTS_SAMPLE_RATES, TinyVocaRecipe, Zonos3Conditioning, Zonos3Recipe,
+};
 
 /// Canonical crate identifier for this architecture recipe package.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
