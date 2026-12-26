@@ -1,8 +1,101 @@
 //! Fail-closed Whisper weight resolution, shape validation, and metadata inspection helpers.
 
+#[cfg(not(miri))]
+use std::collections::{HashMap, VecDeque};
+#[cfg(not(miri))]
+use std::sync::{OnceLock, RwLock};
+
+#[cfg(not(miri))]
+use jero_core::QuantType;
 use jero_core::{K3Error, ModelWeights, TensorDescriptor, TensorView};
 
 use crate::ops::{bounds_err, checked_mul, dequantize_all_finite, is_supported_quant};
+
+#[cfg(not(miri))]
+const MAX_DECODED_F32_CACHE_ENTRIES: usize = 2048;
+
+#[cfg(not(miri))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecodedF32CacheKey {
+    ptr: usize,
+    byte_len: usize,
+    quant: QuantType,
+    fingerprint: u64,
+}
+
+#[cfg(not(miri))]
+#[derive(Debug, Default)]
+struct DecodedF32Cache {
+    entries: HashMap<DecodedF32CacheKey, Vec<f32>>,
+    order: VecDeque<DecodedF32CacheKey>,
+}
+
+#[cfg(not(miri))]
+static DECODED_F32_CACHE: OnceLock<RwLock<DecodedF32Cache>> = OnceLock::new();
+
+#[cfg(not(miri))]
+fn decoded_f32_cache() -> &'static RwLock<DecodedF32Cache> {
+    DECODED_F32_CACHE.get_or_init(|| RwLock::new(DecodedF32Cache::default()))
+}
+
+#[cfg(not(miri))]
+fn fingerprint_bytes(raw: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    if raw.len() <= 65_536 {
+        for &b in raw {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    } else {
+        let step = (raw.len() / 256).max(1);
+        for idx in (0..raw.len()).step_by(step) {
+            hash ^= u64::from(raw[idx]);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in &raw[raw.len() - 64..] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn dequantize_all_finite_cached(view: &TensorView<'_>) -> Result<Vec<f32>, K3Error> {
+    #[cfg(not(miri))]
+    {
+        let raw = view.as_bytes();
+        let key = DecodedF32CacheKey {
+            ptr: raw.as_ptr() as usize,
+            byte_len: raw.len(),
+            quant: view.quant(),
+            fingerprint: fingerprint_bytes(raw),
+        };
+        if let Ok(guard) = decoded_f32_cache().read()
+            && let Some(cached) = guard.entries.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+        let decoded = dequantize_all_finite(view)?;
+        if let Ok(mut guard) = decoded_f32_cache().write() {
+            if !guard.entries.contains_key(&key) {
+                while guard.entries.len() >= MAX_DECODED_F32_CACHE_ENTRIES {
+                    if let Some(oldest) = guard.order.pop_front() {
+                        guard.entries.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                guard.order.push_back(key);
+                guard.entries.insert(key, decoded.clone());
+            }
+        }
+        Ok(decoded)
+    }
+    #[cfg(miri)]
+    {
+        dequantize_all_finite(view)
+    }
+}
 
 pub(crate) fn resolve_tensor<'w>(
     weights: &'w dyn ModelWeights,
@@ -47,7 +140,7 @@ pub(crate) fn require_1d_f32(
             ),
         ));
     }
-    dequantize_all_finite(&view)
+    dequantize_all_finite_cached(&view)
 }
 
 pub(crate) fn require_optional_1d_f32(
@@ -70,7 +163,7 @@ pub(crate) fn require_optional_1d_f32(
             ),
         ));
     }
-    dequantize_all_finite(&view).map(Some)
+    dequantize_all_finite_cached(&view).map(Some)
 }
 
 pub(crate) fn require_2d_matvec<'w>(
@@ -130,7 +223,7 @@ pub(crate) fn require_3d_conv1d_f32(
             ),
         ));
     }
-    dequantize_all_finite(&view)
+    dequantize_all_finite_cached(&view)
 }
 
 pub(crate) fn require_embedding_table<'w>(
