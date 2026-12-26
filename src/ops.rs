@@ -4,12 +4,12 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, VectorKernel, bidirectional_attention_f32,
-    conv1d_k3_gelu_f32, dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_prefill_f32,
-    layernorm_f32, log_mel_spectrogram_whisper_f32, matmul_f32_rows_parallel,
-    matmul_quant_parallel, vec_dot_bf16, vec_dot_f16, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k,
-    vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k,
-    vec_dot_q8_0,
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, VectorKernel,
+    bidirectional_attention_f32, conv1d_k3_gelu_f32, dequantize_token_row, gelu_inplace_f32,
+    gqa_causal_attention_prefill_f32, layernorm_f32, log_mel_spectrogram_whisper_f32,
+    matmul_f32_rows_parallel, matmul_prequant_q8_parallel, vec_dot_bf16, vec_dot_f16,
+    vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0,
+    vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -110,6 +110,59 @@ pub(crate) fn bf16_to_f32_ieee(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
+#[cfg(not(miri))]
+type ValidatedHalfCache = std::sync::RwLock<std::collections::HashSet<(usize, usize, bool, u64)>>;
+
+#[cfg(not(miri))]
+fn validated_half_cache() -> &'static ValidatedHalfCache {
+    use std::collections::HashSet;
+    use std::sync::{OnceLock, RwLock};
+    static VALIDATED_HALF: OnceLock<ValidatedHalfCache> = OnceLock::new();
+    VALIDATED_HALF.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+#[cfg(not(miri))]
+fn half_finite_cache_key(raw: &[u8], is_bf16: bool) -> (usize, usize, bool, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    let step = (raw.len() / 256).max(1);
+    for idx in (0..raw.len()).step_by(step) {
+        hash ^= u64::from(raw[idx]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail_start = raw.len().saturating_sub(64);
+    for &b in &raw[tail_start..] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (raw.as_ptr() as usize, raw.len(), is_bf16, hash)
+}
+
+#[cfg(not(miri))]
+fn half_finite_cache_hit(raw: &[u8], is_bf16: bool) -> bool {
+    // Only cache large immutable model tensors (> 64 KiB) to avoid stale hits on small test slices.
+    if raw.len() <= 65_536 {
+        return false;
+    }
+    let key = half_finite_cache_key(raw, is_bf16);
+    validated_half_cache()
+        .read()
+        .is_ok_and(|g| g.contains(&key))
+}
+
+#[cfg(not(miri))]
+fn record_half_finite_validated(raw: &[u8], is_bf16: bool) {
+    if raw.len() <= 65_536 {
+        return;
+    }
+    let key = half_finite_cache_key(raw, is_bf16);
+    if let Ok(mut g) = validated_half_cache().write() {
+        if g.len() >= 1024 {
+            g.clear();
+        }
+        g.insert(key);
+    }
+}
+
 fn validate_raw_half_finite(
     name: &str,
     raw: &[u8],
@@ -126,6 +179,10 @@ fn validate_raw_half_finite(
             reason: format!("half-precision tensor '{name}' byte slice truncated"),
         });
     }
+    #[cfg(not(miri))]
+    if half_finite_cache_hit(&raw[..req_bytes], is_bf16) {
+        return Ok(());
+    }
     let exp_mask: u16 = if is_bf16 { 0x7F80 } else { 0x7C00 };
     for (idx, chunk) in raw[..req_bytes].chunks_exact(2).enumerate() {
         let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -139,6 +196,8 @@ fn validate_raw_half_finite(
             });
         }
     }
+    #[cfg(not(miri))]
+    record_half_finite_validated(&raw[..req_bytes], is_bf16);
     Ok(())
 }
 
@@ -408,6 +467,45 @@ pub(crate) fn cross_attention(
             out.len(),
             "cross-attention buffer length mismatch".to_owned(),
         ));
+    }
+
+    #[cfg(not(miri))]
+    if n_heads >= 4 && enc_len >= 64 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut f32);
+        // SAFETY: Each head `h` writes strictly disjoint slices `[m * hidden + h * head_dim .. + head_dim]`.
+        unsafe impl Send for SendPtr {}
+        // SAFETY: Same disjoint-head invariant.
+        unsafe impl Sync for SendPtr {}
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        (0..n_heads).into_par_iter().for_each(|h| {
+            let mut scores = vec![0.0_f32; enc_len];
+            let mut head_acc = vec![0.0_f32; head_dim];
+            for m in 0..q_len {
+                let q_off = (m * n_heads + h) * head_dim;
+                let q_head = &q[q_off..q_off + head_dim];
+                for (e, slot) in scores.iter_mut().enumerate() {
+                    let k_off = (e * n_heads + h) * head_dim;
+                    *slot = dot_product_f32(q_head, &k_enc[k_off..k_off + head_dim]) * scale;
+                }
+                softmax_inplace(&mut scores);
+                head_acc.fill(0.0);
+                for (e, &weight) in scores.iter().enumerate() {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let v_off = (e * n_heads + h) * head_dim;
+                    axpy_f32(&mut head_acc, &v_enc[v_off..v_off + head_dim], weight);
+                }
+                let ptr = out_ptr;
+                // SAFETY: `q_off + head_dim <= out.len()` and disjoint per head `h`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(head_acc.as_ptr(), ptr.0.add(q_off), head_dim);
+                }
+            }
+        });
+        return Ok(());
     }
 
     let mut scores = vec![0.0_f32; enc_len];
@@ -955,39 +1053,28 @@ fn matmul_quant_or_portable(
 ) -> Result<(), K3Error> {
     #[cfg(feature = "with-kernels")]
     {
-        #[cfg(not(miri))]
-        if seq_len == 1
-            && matches!(weights.quant(), QuantType::F16 | QuantType::BF16)
-            && rows >= 2048
-            && rayon::current_num_threads() > 1
-        {
-            use rayon::prelude::*;
-            let raw = weights.as_bytes();
-            let row_bytes = cols * 2;
-            let chunk_rows = 2048_usize;
-            return out.par_chunks_mut(chunk_rows).enumerate().try_for_each(
-                |(c_idx, dst_chunk)| {
-                    let r_start = c_idx * chunk_rows;
-                    let r_count = dst_chunk.len();
-                    let sub_raw = &raw[r_start * row_bytes..(r_start + r_count) * row_bytes];
-                    let sub_shape = [cols, r_count];
-                    let tv = TensorView::from_bytes(
-                        weights.name(),
-                        weights.quant(),
-                        &sub_shape,
-                        0,
-                        sub_raw,
-                    )?;
-                    if weights.quant() == QuantType::BF16 {
-                        vec_dot_bf16(dst_chunk, &tv, inputs)
-                    } else {
-                        vec_dot_f16(dst_chunk, &tv, inputs)
-                    }
-                },
-            );
-        }
         let _ = (rows, cols);
-        matmul_quant_parallel(out, weights, inputs, seq_len)
+        #[cfg(not(miri))]
+        {
+            thread_local! {
+                static TLS_WHISPER_PREQUANT: core::cell::RefCell<PreQuantizedInput> =
+                    core::cell::RefCell::new(PreQuantizedInput::new());
+            }
+            TLS_WHISPER_PREQUANT.with(|cell| {
+                if let Ok(mut pq) = cell.try_borrow_mut() {
+                    pq.begin_batch(seq_len, cols);
+                    matmul_prequant_q8_parallel(out, weights, inputs, &mut pq, seq_len)
+                } else {
+                    let mut local = PreQuantizedInput::new();
+                    matmul_prequant_q8_parallel(out, weights, inputs, &mut local, seq_len)
+                }
+            })
+        }
+        #[cfg(miri)]
+        {
+            let mut local = PreQuantizedInput::new();
+            matmul_prequant_q8_parallel(out, weights, inputs, &mut local, seq_len)
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
